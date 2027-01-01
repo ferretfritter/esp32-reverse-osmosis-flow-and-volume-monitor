@@ -87,7 +87,7 @@ Flush has the same flow, total, and use readings, plus its own reset.
 
 A use starts when the outlet starts flowing, and ends after **Use End Delay** seconds without outlet flow (10 by default). Inlet-only setups need `triggers_use: "true"` on the inlet.
 
-Totals and calibration are kept through reboots and firmware updates. A sudden power cut can lose up to the last 5 minutes.
+Totals and calibration are saved on the board and are meant to survive reboots and firmware updates. One update during development did reset the totals, and the cause wasn't found, so note them before you update. A sudden power cut can lose up to the last 5 minutes.
 
 ## Files
 
