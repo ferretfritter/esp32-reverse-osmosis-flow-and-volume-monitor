@@ -1,0 +1,213 @@
+# Sink water meter for a reverse osmosis filter.
+#
+# Pick your sensors in the `packages:` section at the bottom:
+#   - inlet only:  keep `inlet`, delete `outlet` and `flush`, and set the
+#                  inlet's `triggers_use: "true"`
+#   - outlet only: keep `outlet`, delete `inlet` and `flush`
+#   - both:        keep all three (flush = inlet - outlet = RO reject water)
+#
+# Wiring (each Digiten FL-308): red -> 5V/VIN, black -> GND, yellow -> pin below.
+#
+# Saved values (totals, calibration) are kept across reboots and firmware
+# updates: written to flash every 5 min and on every clean reboot/OTA. A sudden
+# power cut can lose up to the last 5 min of usage. They are keyed by each
+# package's `key` / `total_id` - don't change those on an installed device.
+#
+# Wi-Fi: the network is not in this file. It is entered through the setup
+# hotspot and stored on the board, so it survives firmware updates. The hotspot
+# has no password and only appears on a new board or after a Wi-Fi reset, never
+# because the Wi-Fi is down: the board then just keeps trying to reconnect.
+# To reset, hold the board's BOOT button for wifi_reset_time, then let go.
+# Totals and calibration are kept.
+
+substitutions:
+  name: sink-water-meter
+  friendly_name: Sink Water Meter
+  wifi_reset_time: 10s       # how long BOOT must be held to reset Wi-Fi
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  reboot_timeout: 0s   # keep running when Home Assistant is down
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  reboot_timeout: 0s   # no ssid here on purpose: see Wi-Fi at the top
+  ap:
+    ssid: "Water Meter Fallback"
+    ap_timeout: 0s     # never opens because Wi-Fi is down, only with no saved network
+
+captive_portal:
+
+# --- Wi-Fi reset (BOOT button) ----------------------------------------------
+binary_sensor:
+  - platform: gpio
+    id: boot_button
+    internal: true
+    pin:
+      number: GPIO0            # BOOT button on most ESP32 dev boards
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on_off: 50ms
+    on_press:
+      - script.execute: wifi_reset_hold
+    on_release:
+      - script.stop: wifi_reset_hold
+
+script:
+  # Stopped if the button is released early.
+  - id: wifi_reset_hold
+    mode: restart
+    then:
+      - delay: ${wifi_reset_time}
+      - script.execute: wifi_reset
+
+  - id: wifi_reset
+    mode: single
+    then:
+      - logger.log:
+          level: WARN
+          format: "Wi-Fi reset: release BOOT to forget the network and restart"
+      - wait_until:              # restarting with BOOT held could enter flash mode
+          condition:
+            binary_sensor.is_off: boot_button
+      - lambda: |-
+          // Replaces only ESPHome's saved network (its key when no ssid is in the
+          // YAML) with a value it does not accept. A factory reset would also
+          // erase the totals and calibration.
+          uint8_t none = 0;
+          auto saved = global_preferences->make_preference<uint8_t>(88491487UL, true);
+          saved.save(&none);
+          global_preferences->sync();
+          App.safe_reboot();
+
+time:
+  - platform: homeassistant   # only used by Uptime
+
+preferences:
+  flash_write_interval: 5min
+
+# --- Use tracking (Current Use / Last Use) ---------------------------------
+# A "use" starts when the trigger sensor (outlet, see `triggers_use` below)
+# starts flowing, and ends after `Use End Delay` seconds without its flow.
+# Every installed sensor reports how much went through it during that use.
+globals:
+  - id: use_active
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: use_id                     # increments for every new use
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: use_trigger_ms             # time of the trigger sensor's last pulse
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: use_end_delay_s
+    type: float
+    restore_value: true
+    initial_value: "10"
+  # Set when a total is reset or set by hand, so the flush calculation
+  # resyncs instead of treating the jump as water.
+  - id: totals_changed
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+number:
+  - platform: template
+    name: "Use End Delay"
+    entity_category: config
+    icon: mdi:timer-outline
+    unit_of_measurement: "s"
+    mode: box
+    min_value: 2
+    max_value: 120
+    step: 1
+    update_interval: 1s
+    lambda: return id(use_end_delay_s);
+    set_action:
+      - lambda: id(use_end_delay_s) = x;
+
+interval:
+  - interval: 500ms
+    then:
+      - lambda: |-
+          if (id(use_active) &&
+              millis() - id(use_trigger_ms) > (uint32_t) (id(use_end_delay_s) * 1000)) {
+            id(use_active) = false;
+          }
+
+button:
+  - platform: restart
+    name: "Restart"
+    entity_category: config
+
+sensor:
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+    entity_category: diagnostic
+  # The time the board started. It only changes on a restart, so it does not fill
+  # Home Assistant's Activity; Home Assistant shows it as "3 hours ago".
+  - platform: uptime
+    type: timestamp
+    name: "Uptime"
+    entity_category: diagnostic
+  - platform: internal_temperature
+    name: "ESP32 Temperature"
+    update_interval: 60s
+    entity_category: diagnostic
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "IP Address"
+      entity_category: diagnostic
+    mac_address:
+      name: "MAC Address"
+      entity_category: diagnostic
+
+packages:
+  inlet: !include
+    file: flow-sensor.yaml
+    vars:
+      key: inlet
+      label: Inlet
+      pin: GPIO27
+      total_id: lifetime_gallons          # original single-sensor total; keep as-is
+      triggers_use: "false"               # set "true" if you have no outlet sensor
+
+  outlet: !include
+    file: flow-sensor.yaml
+    vars:
+      key: outlet
+      label: Outlet
+      pin: GPIO26
+      total_id: outlet_lifetime_gallons
+      triggers_use: "true"                # outlet flow starts/ends a use
+
+  flush: !include
+    file: flush.yaml
+    vars:
+      inlet_total_id: lifetime_gallons
+      outlet_total_id: outlet_lifetime_gallons

@@ -1,0 +1,135 @@
+# RO flush (reject) water = inlet - outlet. Requires BOTH the inlet and outlet
+# packages; remove this package if either sensor isn't installed.
+#
+# vars:
+#   inlet_total_id / outlet_total_id - the total_id each flow package uses
+
+globals:
+  - id: flush_lifetime_gallons
+    type: double
+    restore_value: true
+    initial_value: "0.0"
+  - id: flush_use_last
+    type: float
+    restore_value: true
+    initial_value: "0.0"
+  - id: flush_use_done_id
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+
+sensor:
+  - platform: template
+    id: flush_flow_rate
+    name: "Flush Flow Rate"
+    unit_of_measurement: "gal/min"
+    device_class: volume_flow_rate
+    state_class: measurement
+    icon: mdi:water-sync
+    accuracy_decimals: 2
+    update_interval: never
+
+  # Per use: inlet use - outlet use, so Inlet = Outlet + Flush for every use.
+  - platform: template
+    id: flush_current_use_sensor
+    name: "Flush Current Use"
+    unit_of_measurement: "gal"
+    device_class: volume
+    state_class: measurement
+    icon: mdi:water-outline
+    accuracy_decimals: 3
+    update_interval: never
+
+  - platform: template
+    id: flush_last_use_sensor
+    name: "Flush Last Use"
+    unit_of_measurement: "gal"
+    device_class: volume
+    state_class: measurement
+    icon: mdi:water-check
+    accuracy_decimals: 3
+    update_interval: never
+
+  - platform: template
+    name: "Flush Water Used"
+    unit_of_measurement: "gal"
+    device_class: water
+    state_class: total_increasing
+    icon: mdi:water-sync
+    accuracy_decimals: 3
+    update_interval: 10s
+    lambda: return id(flush_lifetime_gallons);
+
+button:
+  - platform: template
+    name: "Flush Reset Water Total"
+    entity_category: config
+    icon: mdi:restore
+    on_press:
+      - lambda: id(flush_lifetime_gallons) = 0.0;
+
+interval:
+  - interval: 500ms
+    then:
+      - lambda: |-
+          // Flow: difference of the two windowed flow rates, never below 0.
+          static float last_sent = -1;
+          float gpm = id(inlet_flow) - id(outlet_flow);
+          if (gpm < 0.01f) gpm = 0;
+          if (last_sent < 0 || fabsf(gpm - last_sent) >= 0.005f) {
+            id(flush_flow_rate).publish_state(gpm);
+            last_sent = gpm;
+          }
+
+          // Total: add (inlet gallons - outlet gallons) since last check.
+          // A momentary negative difference (sensor timing) is carried and
+          // cancelled against later water, so the total never goes backwards
+          // but stays exact over time.
+          static bool init = false;
+          static double last_in = 0, last_out = 0, carry = 0;
+          double in_now = id(${inlet_total_id});
+          double out_now = id(${outlet_total_id});
+          if (!init || id(totals_changed) || in_now < last_in || out_now < last_out) {
+            // first run, or a total was reset/set: resync without adding anything
+            last_in = in_now; last_out = out_now; carry = 0; init = true;
+            id(totals_changed) = false;
+            return;
+          }
+          carry += (in_now - last_in) - (out_now - last_out);
+          last_in = in_now; last_out = out_now;
+          if (carry > 0) {
+            id(flush_lifetime_gallons) += carry;
+            carry = 0;
+          }
+
+      # Flush Current Use / Last Use
+      - lambda: |-
+          static bool first = true;
+          static float cur_sent = -1;
+          if (first) {
+            id(flush_last_use_sensor).publish_state(id(flush_use_last));
+            first = false;
+          }
+          uint32_t uid = id(use_id);
+          if (id(use_active)) {
+            float cur = id(inlet_use_current) - id(outlet_use_current);
+            if (cur < 0) cur = 0;
+            if (fabsf(cur - cur_sent) >= 0.001f) {
+              id(flush_current_use_sensor).publish_state(cur);
+              cur_sent = cur;
+            }
+          } else {
+            // record once both sensors have recorded this use
+            if (uid != 0 && id(flush_use_done_id) != uid &&
+                id(inlet_use_done_id) == uid && id(outlet_use_done_id) == uid) {
+              float last = id(inlet_use_last) - id(outlet_use_last);
+              if (last < 0) last = 0;
+              id(flush_use_last) = last;
+              id(flush_use_done_id) = uid;
+              id(flush_last_use_sensor).publish_state(last);
+            }
+            if (cur_sent != 0) {
+              id(flush_current_use_sensor).publish_state(0);
+              cur_sent = 0;
+            }
+          }

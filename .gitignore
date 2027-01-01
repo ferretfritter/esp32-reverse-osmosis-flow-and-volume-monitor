@@ -1,0 +1,7 @@
+# API key and OTA password. Never commit this.
+/secrets.yaml
+
+# ESPHome build output
+/.esphome/
+
+.DS_Store

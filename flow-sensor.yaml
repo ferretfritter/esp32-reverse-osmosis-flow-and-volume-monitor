@@ -1,0 +1,345 @@
+# One flow sensor channel. Included from sink-water-meter.yaml with vars:
+#   key       - short id prefix (inlet / outlet)
+#   label     - name prefix shown in Home Assistant (Inlet / Outlet)
+#   pin       - GPIO the sensor's signal (yellow) wire is on
+#   total_id  - global that stores the lifetime total. NEVER change it for an
+#               installed device, or the saved total is lost.
+#   triggers_use - "true" if this sensor's flow starts/ends a use (Current /
+#               Last Use). Exactly one installed sensor should be "true".
+#
+# Every saved value lives in a global keyed by its id, so entity names can be
+# changed without losing calibration or totals.
+
+globals:
+  - id: ${total_id}
+    type: double
+    restore_value: true
+    initial_value: "0.0"
+  - id: ${key}_ppg                 # pulses per gallon (calibration)
+    type: float
+    restore_value: true
+    initial_value: "4769.6"        # starting value only (21 Hz per L/min); calibrate it
+  - id: ${key}_cal_amount          # index into the Calibration Amount options
+    type: uint8_t
+    restore_value: true
+    initial_value: "0"             # 1 quart
+  - id: ${key}_pulses              # pulses since boot (for windowed flow rate)
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: ${key}_flow                # latest flow rate, gal/min
+    type: float
+    restore_value: false
+    initial_value: "0.0"
+  - id: ${key}_calibrating
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: ${key}_cal_pulses
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: ${key}_cal_last_pulse_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  # Use tracking (see sink-water-meter.yaml)
+  - id: ${key}_use_start           # ${total_id} when the current use started
+    type: double
+    restore_value: false
+    initial_value: "0.0"
+  - id: ${key}_use_seen_id         # use_id the start snapshot belongs to
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: ${key}_use_done_id         # use_id whose Last Use has been recorded
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: ${key}_use_current
+    type: float
+    restore_value: false
+    initial_value: "0.0"
+  - id: ${key}_use_last
+    type: float
+    restore_value: true
+    initial_value: "0.0"
+
+sensor:
+  # Raw pulse input. Its own rate output is internal; flow rate is computed
+  # below by counting pulses over a 2 s window, which ignores single glitches.
+  - platform: pulse_meter
+    id: ${key}_pulse_meter
+    internal: true
+    pin:
+      number: ${pin}
+      mode:
+        input: true
+        pullup: true
+    internal_filter: 100us
+    internal_filter_mode: PULSE    # pulse must stay high 100us to count (rejects glitches)
+    total:
+      id: ${key}_pulse_total
+      internal: true
+      on_raw_value:
+        then:
+          - lambda: |-
+              static uint32_t last = 0;
+              uint32_t now = (uint32_t) x;
+              uint32_t delta = (now >= last) ? (now - last) : 0;
+              last = now;
+              if (delta == 0) return;
+              if (${triggers_use}) {
+                if (!id(use_active)) { id(use_active) = true; id(use_id)++; }
+                id(use_trigger_ms) = millis();
+              }
+              // snapshot the total before counting this use's first pulses
+              if (id(use_active) && id(${key}_use_seen_id) != id(use_id)) {
+                if (id(${key}_use_seen_id) != 0 && id(${key}_use_done_id) != id(${key}_use_seen_id)) {
+                  // previous use ended and a new one began before it was recorded
+                  float prev = id(${total_id}) - id(${key}_use_start);
+                  id(${key}_use_last) = prev < 0 ? 0 : prev;
+                  id(${key}_use_done_id) = id(${key}_use_seen_id);
+                  id(${key}_last_use_sensor).publish_state(id(${key}_use_last));
+                }
+                id(${key}_use_start) = id(${total_id});
+                id(${key}_use_seen_id) = id(use_id);
+              }
+              id(${key}_pulses) += delta;
+              id(${total_id}) += delta / (double) id(${key}_ppg);
+              if (id(${key}_calibrating)) {
+                id(${key}_cal_pulses) += delta;
+                id(${key}_cal_last_pulse_ms) = millis();
+              }
+
+  - platform: template
+    id: ${key}_flow_rate
+    name: "${label} Flow Rate"
+    unit_of_measurement: "gal/min"
+    device_class: volume_flow_rate
+    state_class: measurement
+    icon: mdi:water-pump
+    accuracy_decimals: 2
+    update_interval: never         # published by the 500 ms interval below
+
+  - platform: template
+    id: ${key}_current_use_sensor
+    name: "${label} Current Use"
+    unit_of_measurement: "gal"
+    device_class: volume
+    state_class: measurement
+    icon: mdi:water-outline
+    accuracy_decimals: 3
+    update_interval: never         # published by the 500 ms interval below
+
+  - platform: template
+    id: ${key}_last_use_sensor
+    name: "${label} Last Use"
+    unit_of_measurement: "gal"
+    device_class: volume
+    state_class: measurement
+    icon: mdi:water-check
+    accuracy_decimals: 3
+    update_interval: never
+
+  - platform: template
+    name: "${label} Water Used"
+    unit_of_measurement: "gal"
+    device_class: water
+    state_class: total_increasing
+    icon: mdi:water
+    accuracy_decimals: 3
+    update_interval: 10s
+    lambda: return id(${total_id});
+
+number:
+  - platform: template
+    name: "${label} Pulses per Gallon"
+    entity_category: config
+    icon: mdi:tune-variant
+    mode: box
+    min_value: 100
+    max_value: 20000
+    step: 0.1
+    update_interval: 1s
+    lambda: return id(${key}_ppg);
+    set_action:
+      - lambda: id(${key}_ppg) = x;
+
+select:
+  # How much water you'll run during calibration. Option order must match
+  # CAL_GALLONS in the switch below; add new options at the END only.
+  - platform: template
+    id: ${key}_cal_amount_select
+    name: "${label} Calibration Amount"
+    entity_category: config
+    icon: mdi:cup-water
+    options:
+      - "1 quart"
+      - "2 quarts (½ gallon)"
+      - "3 quarts"
+      - "1 gallon"
+      - "2 gallons"
+      - "1 liter"
+      - "2 liters"
+    update_interval: 1s
+    lambda: |-
+      auto opt = id(${key}_cal_amount_select).at(id(${key}_cal_amount));
+      return opt.has_value() ? std::string(opt.value()) : std::string("1 quart");
+    set_action:
+      - lambda: |-
+          auto i = id(${key}_cal_amount_select).index_of(x);
+          if (i.has_value()) id(${key}_cal_amount) = i.value();
+
+switch:
+  # On = start measuring. Off = save (or discard if almost no water ran).
+  - platform: template
+    name: "${label} Calibrate"
+    entity_category: config
+    icon: mdi:progress-wrench
+    restore_mode: ALWAYS_OFF
+    lambda: return id(${key}_calibrating);
+    turn_on_action:
+      - lambda: |-
+          id(${key}_cal_pulses) = 0;
+          id(${key}_cal_last_pulse_ms) = millis();
+          id(${key}_calibrating) = true;
+          std::string amt = id(${key}_cal_amount_select).current_option();
+          id(${key}_cal_status).publish_state("Measuring: run " + amt + " now");
+    turn_off_action:
+      - lambda: |-
+          if (!id(${key}_calibrating)) return;
+          id(${key}_calibrating) = false;
+          uint32_t p = id(${key}_cal_pulses);
+          if (p < 50) {
+            id(${key}_cal_status).publish_state("Cancelled, not saved");
+            return;
+          }
+          float old_ppg = id(${key}_ppg);
+          // Gallons for each Calibration Amount option, in the same order.
+          static const float CAL_GALLONS[] = {0.25f, 0.5f, 0.75f, 1.0f, 2.0f,
+                                              0.264172f, 0.528344f};
+          uint8_t i = id(${key}_cal_amount);
+          if (i >= sizeof(CAL_GALLONS) / sizeof(CAL_GALLONS[0])) i = 0;
+          float gallons = CAL_GALLONS[i];
+          float ppg = p / gallons;
+          std::string amt = id(${key}_cal_amount_select).current_option();
+          char buf[160];
+          if (ppg < 100 || ppg > 20000) {
+            snprintf(buf, sizeof(buf),
+                     "Not saved: %u pulses / %s = %.0f pulses/gal, outside 100-20000. "
+                     "Check Calibration Amount matches the water you ran.",
+                     (unsigned) p, amt.c_str(), ppg);
+            id(${key}_cal_status).publish_state(buf);
+            return;
+          }
+          id(${key}_ppg) = ppg;
+          snprintf(buf, sizeof(buf), "Saved: %u pulses / %s = %.0f pulses/gal (was %.0f)",
+                   (unsigned) p, amt.c_str(), ppg, old_ppg);
+          id(${key}_cal_status).publish_state(buf);
+
+button:
+  - platform: template
+    name: "${label} Reset Water Total"
+    entity_category: config
+    icon: mdi:restore
+    on_press:
+      - lambda: |-
+          id(${total_id}) = 0.0;
+          id(${key}_use_start) = 0.0;
+          id(totals_changed) = true;
+
+text_sensor:
+  - platform: template
+    id: ${key}_cal_status
+    name: "${label} Calibration Status"
+    entity_category: diagnostic
+    icon: mdi:information-outline
+    update_interval: never
+
+interval:
+  # Flow rate = pulses in the last 2 s (4 x 500 ms slots), sent at most every
+  # 500 ms and only when it changes.
+  - interval: 500ms
+    then:
+      - lambda: |-
+          static uint32_t ring[4] = {0, 0, 0, 0};
+          static uint8_t idx = 0;
+          static uint8_t filled = 0;
+          static float last_sent = -1;
+          static uint32_t last_cal_shown = UINT32_MAX;
+
+          if (last_sent < 0) id(${key}_cal_status).publish_state("Idle");
+
+          uint32_t now = id(${key}_pulses);
+          uint32_t oldest = ring[idx];
+          ring[idx] = now;
+          idx = (idx + 1) % 4;
+          if (filled < 4) filled++;
+
+          float gpm = 0;
+          if (filled == 4) {
+            // pulses over 2 s -> pulses/min -> gal/min
+            gpm = (now - oldest) * 30.0f / id(${key}_ppg);
+          }
+          id(${key}_flow) = gpm;
+          if (last_sent < 0 || fabsf(gpm - last_sent) >= 0.005f) {
+            id(${key}_flow_rate).publish_state(gpm);
+            last_sent = gpm;
+          }
+
+          if (id(${key}_calibrating)) {
+            uint32_t p = id(${key}_cal_pulses);
+            if (millis() - id(${key}_cal_last_pulse_ms) > 600000) {
+              id(${key}_calibrating) = false;
+              id(${key}_cal_status).publish_state("Timed out after 10 min, not saved");
+            } else if (p != last_cal_shown) {
+              char buf[64];
+              snprintf(buf, sizeof(buf), "Measuring: %u pulses", (unsigned) p);
+              id(${key}_cal_status).publish_state(buf);
+              last_cal_shown = p;
+            }
+          } else {
+            last_cal_shown = UINT32_MAX;
+          }
+
+      # Current Use / Last Use
+      - lambda: |-
+          static bool first = true;
+          static float cur_sent = -1;
+          if (first) {
+            id(${key}_last_use_sensor).publish_state(id(${key}_use_last));
+            first = false;
+          }
+          uint32_t uid = id(use_id);
+          if (id(use_active)) {
+            if (id(${key}_use_seen_id) != uid) {      // no pulses yet this use
+              if (id(${key}_use_seen_id) != 0 && id(${key}_use_done_id) != id(${key}_use_seen_id)) {
+                float prev = id(${total_id}) - id(${key}_use_start);
+                id(${key}_use_last) = prev < 0 ? 0 : prev;
+                id(${key}_use_done_id) = id(${key}_use_seen_id);
+                id(${key}_last_use_sensor).publish_state(id(${key}_use_last));
+              }
+              id(${key}_use_start) = id(${total_id});
+              id(${key}_use_seen_id) = uid;
+            }
+            float cur = id(${total_id}) - id(${key}_use_start);
+            id(${key}_use_current) = cur;
+            if (fabsf(cur - cur_sent) >= 0.001f) {
+              id(${key}_current_use_sensor).publish_state(cur);
+              cur_sent = cur;
+            }
+          } else if (uid != 0 && id(${key}_use_done_id) != uid) {
+            // use just ended: record it
+            float last = (id(${key}_use_seen_id) == uid)
+                             ? (float) (id(${total_id}) - id(${key}_use_start)) : 0.0f;
+            if (last < 0) last = 0;                   // total was reset mid-use
+            id(${key}_use_last) = last;
+            id(${key}_use_done_id) = uid;
+            id(${key}_use_current) = 0;
+            id(${key}_last_use_sensor).publish_state(last);
+          }
+          if (!id(use_active) && cur_sent != 0) {
+            id(${key}_current_use_sensor).publish_state(0);
+            cur_sent = 0;
+          }
